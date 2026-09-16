@@ -6,40 +6,65 @@ on:
       service_name:
         required: true
         type: string
+
       container_name:
         required: false
         type: string
         default: ""
+
       service_path:
         required: true
         type: string
+
       host_port:
         required: true
         type: string
+
       container_internal_port:
         required: true
         type: string
+
     secrets:
       AWS_ACCESS_KEY_ID:
         required: true
+
       AWS_SECRET_ACCESS_KEY:
         required: true
+
       AWS_REGION:
         required: true
+
       AWS_ACCOUNT_ID:
         required: true
+
       EC2_HOST:
         required: true
+
       EC2_USER:
         required: true
+
       EC2_SSH_KEY:
         required: true
 
+
 jobs:
   build-and-deploy:
+
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
+
+      # ============================================================
+      # CHECKOUT
+      # ============================================================
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+
+      # ============================================================
+      # AWS CREDENTIALS
+      # ============================================================
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -48,17 +73,35 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ secrets.AWS_REGION }}
 
-      - name: Login to ECR
+
+      # ============================================================
+      # ECR LOGIN
+      # ============================================================
+
+      - name: Login to Amazon ECR
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build, tag, push image
+
+      # ============================================================
+      # BUILD + PUSH DOCKER IMAGE
+      # ============================================================
+
+      - name: Build and push Docker image
         working-directory: ${{ inputs.service_path }}
+
         env:
           REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+
         run: |
+
           IMAGE=$REGISTRY/${{ inputs.service_name }}
-          docker build --platform linux/amd64 \
+
+          echo "Building image:"
+          echo "$IMAGE"
+
+          docker build \
+            --platform linux/amd64 \
             --build-arg VITE_APP_NAME="ATS Platform" \
             --build-arg VITE_API_BASE_URL="https://3-109-200-150.nip.io/api" \
             --build-arg VITE_RESUME_API_URL="http://13.201.83.169:8000" \
@@ -74,26 +117,201 @@ jobs:
             --build-arg VITE_MICROSOFT_CLIENT_ID="f25a60c5-9c28-4831-a1f6-4b579478cf57" \
             --build-arg VITE_MICROSOFT_TENANT_ID="8fd01e35-b4fc-4895-9a2b-773e529fbdb5" \
             --build-arg VITE_MICROSOFT_REDIRECT_URI="https://3-109-200-150.nip.io/microsoft-redirect.html" \
-            -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
+            -t $IMAGE:${{ github.sha }} \
+            -t $IMAGE:latest \
+            .
+
+          echo "Pushing SHA image..."
           docker push $IMAGE:${{ github.sha }}
+
+          echo "Pushing latest image..."
           docker push $IMAGE:latest
+
+
+      # ============================================================
+      # DEPLOY TO EC2
+      # ============================================================
 
       - name: Deploy to EC2
         uses: appleboy/ssh-action@v1.0.3
+
         with:
+
           host: ${{ secrets.EC2_HOST }}
+
           username: ${{ secrets.EC2_USER }}
+
           key: ${{ secrets.EC2_SSH_KEY }}
+
           script: |
+
+            set -e
+
+            echo "========================================="
+            echo "Starting frontend deployment"
+            echo "========================================="
+
+
+            # ======================================================
+            # VARIABLES
+            # ======================================================
+
             IMAGE=${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/${{ inputs.service_name }}
+
             CONTAINER_NAME="${{ inputs.container_name }}"
-            if [ -z "$CONTAINER_NAME" ]; then CONTAINER_NAME="${{ inputs.service_name }}"; fi
-            aws ecr get-login-password --region ${{ secrets.AWS_REGION }} | sudo docker login --username AWS --password-stdin ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com
-            sudo docker pull $IMAGE:latest
-            sudo docker stop $CONTAINER_NAME 2>/dev/null || true
-            sudo docker rm $CONTAINER_NAME 2>/dev/null || true
+
+            if [ -z "$CONTAINER_NAME" ]; then
+              CONTAINER_NAME="${{ inputs.service_name }}"
+            fi
+
+            NETWORK_NAME="ats-net"
+
+
+            echo "IMAGE=$IMAGE"
+            echo "CONTAINER_NAME=$CONTAINER_NAME"
+            echo "NETWORK_NAME=$NETWORK_NAME"
+
+
+            # ======================================================
+            # CHECK DOCKER NETWORK
+            # ======================================================
+
+            echo "Checking Docker network..."
+
+            if ! sudo docker network inspect "$NETWORK_NAME" >/dev/null 2>&1; then
+
+              echo "Docker network $NETWORK_NAME does not exist."
+
+              echo "Creating Docker network..."
+
+              sudo docker network create "$NETWORK_NAME"
+
+            else
+
+              echo "Docker network $NETWORK_NAME already exists."
+
+            fi
+
+
+            # ======================================================
+            # LOGIN TO ECR
+            # ======================================================
+
+            echo "Logging in to ECR..."
+
+            aws ecr get-login-password \
+              --region ${{ secrets.AWS_REGION }} \
+              | sudo docker login \
+                  --username AWS \
+                  --password-stdin \
+                  ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com
+
+
+            # ======================================================
+            # PULL LATEST IMAGE
+            # ======================================================
+
+            echo "Pulling latest frontend image..."
+
+            sudo docker pull "$IMAGE:latest"
+
+
+            # ======================================================
+            # STOP OLD CONTAINER
+            # ======================================================
+
+            echo "Stopping old container..."
+
+            sudo docker stop "$CONTAINER_NAME" 2>/dev/null || true
+
+
+            # ======================================================
+            # REMOVE OLD CONTAINER
+            # ======================================================
+
+            echo "Removing old container..."
+
+            sudo docker rm "$CONTAINER_NAME" 2>/dev/null || true
+
+
+            # ======================================================
+            # START NEW CONTAINER
+            # ======================================================
+
+            echo "Starting new frontend container..."
+
             sudo docker run -d \
+              --network "$NETWORK_NAME" \
               -p ${{ inputs.host_port }}:${{ inputs.container_internal_port }} \
-              --name $CONTAINER_NAME \
+              --name "$CONTAINER_NAME" \
               --restart unless-stopped \
-              $IMAGE:latest
+              "$IMAGE:latest"
+
+
+            # ======================================================
+            # WAIT FOR CONTAINER
+            # ======================================================
+
+            echo "Waiting for container to start..."
+
+            sleep 5
+
+
+            # ======================================================
+            # CHECK CONTAINER STATUS
+            # ======================================================
+
+            echo "========================================="
+            echo "Docker container status"
+            echo "========================================="
+
+            sudo docker ps \
+              --filter "name=$CONTAINER_NAME"
+
+
+            # ======================================================
+            # VERIFY NETWORK
+            # ======================================================
+
+            echo "========================================="
+            echo "Checking Docker network"
+            echo "========================================="
+
+            sudo docker inspect "$CONTAINER_NAME" \
+              --format '{{json .NetworkSettings.Networks}}'
+
+
+            # ======================================================
+            # SHOW LOGS
+            # ======================================================
+
+            echo "========================================="
+            echo "Frontend container logs"
+            echo "========================================="
+
+            sudo docker logs \
+              --tail 30 \
+              "$CONTAINER_NAME"
+
+
+            # ======================================================
+            # FINAL CHECK
+            # ======================================================
+
+            if sudo docker ps \
+              --format '{{.Names}}' \
+              | grep -q "^${CONTAINER_NAME}$"; then
+
+              echo "========================================="
+              echo "Frontend deployment SUCCESS"
+              echo "========================================="
+
+            else
+
+              echo "========================================="
+              echo "Frontend deployment FAILED"
+              echo "========================================="
+
+              exit 1
+
+            fi
